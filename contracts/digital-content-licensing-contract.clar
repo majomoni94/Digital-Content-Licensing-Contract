@@ -7,9 +7,15 @@
 (define-constant err-invalid-license-type (err u105))
 (define-constant err-content-not-found (err u106))
 (define-constant err-license-not-transferable (err u107))
+(define-constant err-auction-not-found (err u108))
+(define-constant err-auction-ended (err u109))
+(define-constant err-auction-not-ended (err u110))
+(define-constant err-bid-too-low (err u111))
+(define-constant err-auction-active (err u112))
 
 (define-data-var next-content-id uint u1)
 (define-data-var next-license-id uint u1)
+(define-data-var next-auction-id uint u1)
 (define-data-var platform-fee-percentage uint u250)
 
 (define-map content-registry
@@ -40,6 +46,25 @@
 
 (define-map creator-earnings principal uint)
 (define-map platform-earnings principal uint)
+
+(define-map auction-registry
+  uint
+  {
+    content-id: uint,
+    creator: principal,
+    starting-price: uint,
+    current-bid: uint,
+    current-bidder: (optional principal),
+    end-block: uint,
+    ended: bool,
+    license-duration: (optional uint)
+  }
+)
+
+(define-map auction-bids
+  { auction-id: uint, bidder: principal }
+  { amount: uint, refunded: bool }
+)
 
 (define-non-fungible-token license-nft uint)
 
@@ -79,6 +104,25 @@
 
 (define-read-only (has-valid-license (content-id uint) (user principal))
   false
+)
+
+(define-read-only (get-auction-info (auction-id uint))
+  (map-get? auction-registry auction-id)
+)
+
+(define-read-only (get-auction-bid (auction-id uint) (bidder principal))
+  (map-get? auction-bids { auction-id: auction-id, bidder: bidder })
+)
+
+(define-read-only (is-auction-active (auction-id uint))
+  (match (map-get? auction-registry auction-id)
+    auction-data
+    (and
+      (not (get ended auction-data))
+      (> (get end-block auction-data) stacks-block-height)
+    )
+    false
+  )
 )
 
 (define-public (register-content 
@@ -293,6 +337,146 @@
         ))
       })
     )
+    (ok true)
+  )
+)
+
+(define-public (create-auction
+  (content-id uint)
+  (starting-price uint)
+  (duration-blocks uint)
+  (license-duration (optional uint))
+)
+  (let
+    (
+      (content-info (unwrap! (map-get? content-registry content-id) err-content-not-found))
+      (auction-id (var-get next-auction-id))
+    )
+    (asserts! (is-eq tx-sender (get creator content-info)) err-unauthorized)
+    (asserts! (> starting-price u0) err-insufficient-funds)
+    (asserts! (> duration-blocks u0) err-invalid-license-type)
+    
+    (map-set auction-registry auction-id
+      {
+        content-id: content-id,
+        creator: tx-sender,
+        starting-price: starting-price,
+        current-bid: u0,
+        current-bidder: none,
+        end-block: (+ stacks-block-height duration-blocks),
+        ended: false,
+        license-duration: license-duration
+      }
+    )
+    
+    (var-set next-auction-id (+ auction-id u1))
+    (ok auction-id)
+  )
+)
+
+(define-public (place-bid (auction-id uint) (bid-amount uint))
+  (let
+    (
+      (auction-info (unwrap! (map-get? auction-registry auction-id) err-auction-not-found))
+      (current-bid-key { auction-id: auction-id, bidder: tx-sender })
+      (existing-bid (default-to { amount: u0, refunded: false } 
+                     (map-get? auction-bids current-bid-key)))
+    )
+    (asserts! (is-auction-active auction-id) err-auction-ended)
+    (asserts! (> bid-amount (get current-bid auction-info)) err-bid-too-low)
+    (asserts! (>= bid-amount (get starting-price auction-info)) err-bid-too-low)
+    
+    (try! (stx-transfer? bid-amount tx-sender (as-contract tx-sender)))
+    
+    (map-set auction-bids current-bid-key
+      { amount: (+ (get amount existing-bid) bid-amount), refunded: false }
+    )
+    
+    (map-set auction-registry auction-id
+      (merge auction-info {
+        current-bid: bid-amount,
+        current-bidder: (some tx-sender)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (end-auction (auction-id uint))
+  (let
+    (
+      (auction-info (unwrap! (map-get? auction-registry auction-id) err-auction-not-found))
+      (content-info (unwrap! (map-get? content-registry (get content-id auction-info)) err-content-not-found))
+      (final-price (get current-bid auction-info))
+      (platform-fee (/ (* final-price (var-get platform-fee-percentage)) u10000))
+      (creator-payment (- final-price platform-fee))
+      (winner (get current-bidder auction-info))
+    )
+    (asserts! (not (is-auction-active auction-id)) err-auction-not-ended)
+    (asserts! (not (get ended auction-info)) err-auction-ended)
+    
+    (map-set auction-registry auction-id
+      (merge auction-info { ended: true })
+    )
+    
+    (match winner
+      winning-bidder
+      (begin
+        (let
+          (
+            (license-id (var-get next-license-id))
+          )
+          (map-set license-registry license-id
+            {
+              content-id: (get content-id auction-info),
+              licensee: winning-bidder,
+              license-type: u1,
+              price-paid: final-price,
+              issued-at: stacks-block-height,
+              expires-at: (get license-duration auction-info),
+              transferable: true,
+              active: true
+            }
+          )
+          
+          (try! (nft-mint? license-nft license-id winning-bidder))
+          
+          (map-set creator-earnings (get creator content-info)
+            (+ (get-creator-earnings (get creator content-info)) creator-payment)
+          )
+          
+          (map-set platform-earnings contract-owner
+            (+ (get-platform-earnings contract-owner) platform-fee)
+          )
+          
+          (var-set next-license-id (+ license-id u1))
+        )
+      )
+      true
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (refund-bid (auction-id uint))
+  (let
+    (
+      (auction-info (unwrap! (map-get? auction-registry auction-id) err-auction-not-found))
+      (bid-key { auction-id: auction-id, bidder: tx-sender })
+      (bid-info (unwrap! (map-get? auction-bids bid-key) err-not-found))
+      (winner (get current-bidder auction-info))
+    )
+    (asserts! (get ended auction-info) err-auction-active)
+    (asserts! (not (get refunded bid-info)) err-insufficient-funds)
+    (asserts! (not (is-eq (some tx-sender) winner)) err-unauthorized)
+    
+    (map-set auction-bids bid-key
+      (merge bid-info { refunded: true })
+    )
+    
+    (try! (as-contract (stx-transfer? (get amount bid-info) tx-sender tx-sender)))
     (ok true)
   )
 )
