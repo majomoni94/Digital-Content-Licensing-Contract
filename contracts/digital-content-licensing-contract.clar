@@ -12,6 +12,9 @@
 (define-constant err-auction-not-ended (err u110))
 (define-constant err-bid-too-low (err u111))
 (define-constant err-auction-active (err u112))
+(define-constant err-invalid-rating (err u113))
+(define-constant err-rating-already-exists (err u114))
+(define-constant err-cannot-rate-self (err u115))
 
 (define-data-var next-content-id uint u1)
 (define-data-var next-license-id uint u1)
@@ -64,6 +67,26 @@
 (define-map auction-bids
   { auction-id: uint, bidder: principal }
   { amount: uint, refunded: bool }
+)
+
+(define-map creator-ratings
+  { rater: principal, creator: principal }
+  { rating: uint, timestamp: uint }
+)
+
+(define-map licensee-ratings
+  { rater: principal, licensee: principal }
+  { rating: uint, timestamp: uint }
+)
+
+(define-map creator-rating-stats
+  principal
+  { total-ratings: uint, sum-ratings: uint }
+)
+
+(define-map licensee-rating-stats
+  principal
+  { total-ratings: uint, sum-ratings: uint }
 )
 
 (define-non-fungible-token license-nft uint)
@@ -123,6 +146,46 @@
     )
     false
   )
+)
+
+(define-read-only (get-creator-rating-stats (creator principal))
+  (match (map-get? creator-rating-stats creator)
+    stats
+    (let
+      (
+        (total (get total-ratings stats))
+      )
+      (if (> total u0)
+        (some { average-rating: (/ (get sum-ratings stats) total), total-ratings: total })
+        (some { average-rating: u0, total-ratings: u0 })
+      )
+    )
+    (some { average-rating: u0, total-ratings: u0 })
+  )
+)
+
+(define-read-only (get-licensee-rating-stats (licensee principal))
+  (match (map-get? licensee-rating-stats licensee)
+    stats
+    (let
+      (
+        (total (get total-ratings stats))
+      )
+      (if (> total u0)
+        (some { average-rating: (/ (get sum-ratings stats) total), total-ratings: total })
+        (some { average-rating: u0, total-ratings: u0 })
+      )
+    )
+    (some { average-rating: u0, total-ratings: u0 })
+  )
+)
+
+(define-read-only (get-creator-rating (rater principal) (creator principal))
+  (map-get? creator-ratings { rater: rater, creator: creator })
+)
+
+(define-read-only (get-licensee-rating (rater principal) (licensee principal))
+  (map-get? licensee-ratings { rater: rater, licensee: licensee })
 )
 
 (define-public (register-content 
@@ -471,12 +534,64 @@
     (asserts! (get ended auction-info) err-auction-active)
     (asserts! (not (get refunded bid-info)) err-insufficient-funds)
     (asserts! (not (is-eq (some tx-sender) winner)) err-unauthorized)
-    
+
     (map-set auction-bids bid-key
       (merge bid-info { refunded: true })
     )
-    
+
     (try! (as-contract (stx-transfer? (get amount bid-info) tx-sender tx-sender)))
+    (ok true)
+  )
+)
+
+(define-public (rate-creator (creator principal) (rating uint))
+  (let
+    (
+      (rating-key { rater: tx-sender, creator: creator })
+      (existing-rating (map-get? creator-ratings rating-key))
+      (current-stats (default-to { total-ratings: u0, sum-ratings: u0 } (map-get? creator-rating-stats creator)))
+    )
+    (asserts! (not (is-eq tx-sender creator)) err-cannot-rate-self)
+    (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-rating)
+    (asserts! (is-none existing-rating) err-rating-already-exists)
+
+    (map-set creator-ratings rating-key
+      { rating: rating, timestamp: stacks-block-height }
+    )
+
+    (map-set creator-rating-stats creator
+      {
+        total-ratings: (+ (get total-ratings current-stats) u1),
+        sum-ratings: (+ (get sum-ratings current-stats) rating)
+      }
+    )
+
+    (ok true)
+  )
+)
+
+(define-public (rate-licensee (licensee principal) (rating uint))
+  (let
+    (
+      (rating-key { rater: tx-sender, licensee: licensee })
+      (existing-rating (map-get? licensee-ratings rating-key))
+      (current-stats (default-to { total-ratings: u0, sum-ratings: u0 } (map-get? licensee-rating-stats licensee)))
+    )
+    (asserts! (not (is-eq tx-sender licensee)) err-cannot-rate-self)
+    (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-rating)
+    (asserts! (is-none existing-rating) err-rating-already-exists)
+
+    (map-set licensee-ratings rating-key
+      { rating: rating, timestamp: stacks-block-height }
+    )
+
+    (map-set licensee-rating-stats licensee
+      {
+        total-ratings: (+ (get total-ratings current-stats) u1),
+        sum-ratings: (+ (get sum-ratings current-stats) rating)
+      }
+    )
+
     (ok true)
   )
 )
