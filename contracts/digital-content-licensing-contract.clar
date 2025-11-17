@@ -133,6 +133,24 @@
   (map-get? auction-registry auction-id)
 )
 
+(define-read-only (quote-license-price (content-id uint) (license-type uint) (duration-blocks (optional uint)))
+  (match (map-get? content-registry content-id)
+    content-info
+    (let
+      (
+        (base (get base-price content-info))
+        (price (calculate-license-price base license-type duration-blocks))
+        (fee (/ (* price (var-get platform-fee-percentage)) u10000))
+        (creator-payment (- price fee))
+        (royalty (/ (* creator-payment (get royalty-percentage content-info)) u10000))
+        (creator-net (- creator-payment royalty))
+      )
+      (some { base-price: base, quote: price, platform-fee: fee, creator-royalty: royalty, creator-net: creator-net })
+    )
+    none
+  )
+)
+
 (define-read-only (get-auction-bid (auction-id uint) (bidder principal))
   (map-get? auction-bids { auction-id: auction-id, bidder: bidder })
 )
