@@ -15,6 +15,10 @@
 (define-constant err-invalid-rating (err u113))
 (define-constant err-rating-already-exists (err u114))
 (define-constant err-cannot-rate-self (err u115))
+(define-constant err-listing-not-found (err u116))
+(define-constant err-listing-exists (err u117))
+(define-constant err-seller-only (err u118))
+(define-constant err-price-zero (err u119))
 
 (define-data-var next-content-id uint u1)
 (define-data-var next-license-id uint u1)
@@ -87,6 +91,11 @@
 (define-map licensee-rating-stats
   principal
   { total-ratings: uint, sum-ratings: uint }
+)
+
+(define-map market-listings
+  uint
+  { price: uint, seller: principal }
 )
 
 (define-non-fungible-token license-nft uint)
@@ -610,6 +619,77 @@
       }
     )
 
+    (ok true)
+  )
+)
+
+(define-public (list-license-for-sale (license-id uint) (price uint))
+  (let
+    (
+      (license-owner (unwrap! (nft-get-owner? license-nft license-id) err-not-found))
+      (license-info (unwrap! (map-get? license-registry license-id) err-not-found))
+    )
+    (asserts! (is-eq tx-sender license-owner) err-seller-only)
+    (asserts! (get transferable license-info) err-license-not-transferable)
+    (asserts! (is-license-valid license-id) err-license-expired)
+    (asserts! (> price u0) err-price-zero)
+    (asserts! (is-none (map-get? market-listings license-id)) err-listing-exists)
+
+    (try! (nft-transfer? license-nft license-id tx-sender (as-contract tx-sender)))
+    
+    (map-set market-listings license-id
+      { price: price, seller: tx-sender }
+    )
+    (ok true)
+  )
+)
+
+(define-public (unlist-license (license-id uint))
+  (let
+    (
+      (listing (unwrap! (map-get? market-listings license-id) err-listing-not-found))
+    )
+    (asserts! (is-eq tx-sender (get seller listing)) err-seller-only)
+    
+    (try! (as-contract (nft-transfer? license-nft license-id tx-sender (get seller listing))))
+    (map-delete market-listings license-id)
+    (ok true)
+  )
+)
+
+(define-public (buy-license (license-id uint))
+  (let
+    (
+      (buyer tx-sender)
+      (listing (unwrap! (map-get? market-listings license-id) err-listing-not-found))
+      (price (get price listing))
+      (seller (get seller listing))
+      (license-info (unwrap! (map-get? license-registry license-id) err-not-found))
+      (content-info (unwrap! (map-get? content-registry (get content-id license-info)) err-content-not-found))
+      (platform-fee (/ (* price (var-get platform-fee-percentage)) u10000))
+      (royalty-amount (/ (* (- price platform-fee) (get royalty-percentage content-info)) u10000))
+      (seller-payout (- (- price platform-fee) royalty-amount))
+    )
+    (asserts! (not (is-eq buyer seller)) err-seller-only)
+    
+    (try! (stx-transfer? price buyer (as-contract tx-sender)))
+    
+    (try! (as-contract (stx-transfer? seller-payout tx-sender seller)))
+    (try! (as-contract (nft-transfer? license-nft license-id tx-sender buyer)))
+    
+    (map-set platform-earnings contract-owner
+      (+ (get-platform-earnings contract-owner) platform-fee)
+    )
+    
+    (map-set creator-earnings (get creator content-info)
+      (+ (get-creator-earnings (get creator content-info)) royalty-amount)
+    )
+    
+    (map-set license-registry license-id
+      (merge license-info { licensee: buyer })
+    )
+    
+    (map-delete market-listings license-id)
     (ok true)
   )
 )
