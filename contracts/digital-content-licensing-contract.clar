@@ -19,6 +19,7 @@
 (define-constant err-listing-exists (err u117))
 (define-constant err-seller-only (err u118))
 (define-constant err-price-zero (err u119))
+(define-constant err-self-referral (err u120))
 
 (define-data-var next-content-id uint u1)
 (define-data-var next-license-id uint u1)
@@ -691,5 +692,61 @@
     
     (map-delete market-listings license-id)
     (ok true)
+  )
+)
+
+(define-public (purchase-license-with-referral
+  (content-id uint)
+  (license-type uint)
+  (duration-blocks (optional uint))
+  (referrer principal)
+)
+  (let
+    (
+      (content-info (unwrap! (map-get? content-registry content-id) err-content-not-found))
+      (license-id (var-get next-license-id))
+      (license-price (calculate-license-price (get base-price content-info) license-type duration-blocks))
+      (platform-fee (/ (* license-price (var-get platform-fee-percentage)) u10000))
+      (referral-reward (/ platform-fee u2))
+      (platform-net (- platform-fee referral-reward))
+      (creator-payment (- license-price platform-fee))
+      (royalty-amount (/ (* creator-payment (get royalty-percentage content-info)) u10000))
+      (creator-final-payment (- creator-payment royalty-amount))
+      (expires-at (match duration-blocks
+        blocks (some (+ stacks-block-height blocks))
+        none
+      ))
+    )
+    (asserts! (not (is-eq tx-sender referrer)) err-self-referral)
+    
+    (try! (stx-transfer? license-price tx-sender (as-contract tx-sender)))
+    
+    (try! (as-contract (stx-transfer? referral-reward tx-sender referrer)))
+    
+    (map-set license-registry license-id
+      {
+        content-id: content-id,
+        licensee: tx-sender,
+        license-type: license-type,
+        price-paid: license-price,
+        issued-at: stacks-block-height,
+        expires-at: expires-at,
+        transferable: (is-eq license-type u1),
+        active: true
+      }
+    )
+    
+    (try! (nft-mint? license-nft license-id tx-sender))
+    
+    (map-set creator-earnings (get creator content-info)
+      (+ (get-creator-earnings (get creator content-info)) creator-final-payment)
+    )
+    
+    (map-set platform-earnings contract-owner
+      (+ (get-platform-earnings contract-owner) platform-net)
+    )
+    
+    (var-set next-license-id (+ license-id u1))
+    (ok license-id)
   )
 )
